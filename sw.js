@@ -1,11 +1,12 @@
 /* Service worker: menyimpan file aplikasi agar bisa dibuka tanpa internet. */
-const CACHE = 'ayu-seserahan-v1';
+const CACHE = 'ayu-seserahan-v2';
 const ASSETS = [
   './',
   './index.html',
   './css/style.css',
   './js/db.js',
   './js/ui.js',
+  './js/sync.js',
   './js/app.js',
   './manifest.webmanifest',
   './icons/icon.svg',

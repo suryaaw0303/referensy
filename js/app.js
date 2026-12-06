@@ -61,11 +61,28 @@
     SETTINGS = { ...DEFAULT_SETTINGS, ...((await DB.get('settings', 'main')) || {}) };
     $('#brand-name').textContent = SETTINGS.bizName;
   }
-  async function saveSettings(patch) {
+  const SHARED_SETTING_KEYS = ['bizName', 'bizTagline', 'bizAddress', 'bizPhone', 'bizInstagram', 'staff', 'codePrefix', 'terms'];
+  async function saveSettings(patch, { shared = false } = {}) {
     Object.assign(SETTINGS, patch);
+    if (shared) SETTINGS.updatedAt = Date.now();
     await DB.put('settings', SETTINGS);
     $('#brand-name').textContent = SETTINGS.bizName;
+    if (shared) Sync.markSettingsDirty();
   }
+  Sync.hooks.getSettings = () => {
+    if (!SETTINGS.updatedAt) { SETTINGS.updatedAt = Date.now(); DB.put('settings', SETTINGS); }
+    const out = { updatedAt: SETTINGS.updatedAt };
+    SHARED_SETTING_KEYS.forEach((k) => { out[k] = SETTINGS[k]; });
+    return out;
+  };
+  Sync.hooks.applySettings = async (data, updatedAt) => {
+    if ((updatedAt || 0) <= (SETTINGS.updatedAt || 0)) return false;
+    SHARED_SETTING_KEYS.forEach((k) => { if (data[k] !== undefined) SETTINGS[k] = data[k]; });
+    SETTINGS.updatedAt = updatedAt;
+    await DB.put('settings', SETTINGS);
+    $('#brand-name').textContent = SETTINGS.bizName;
+    return true;
+  };
   const staffList = () => SETTINGS.staff.split(',').map((s) => s.trim()).filter(Boolean);
 
   const getOrders = () => DB.getAll('orders');
@@ -73,17 +90,33 @@
 
   async function saveOrder(o, logText) {
     o.updatedAt = Date.now();
+    o._dirty = true;
     if (logText) {
       o.history = o.history || [];
       o.history.unshift({ at: Date.now(), text: logText });
     }
     await DB.put('orders', o);
+    Sync.schedule();
     return o;
+  }
+
+  async function removePhoto(id) {
+    const p = await DB.get('photos', id);
+    if (!p) return;
+    await DB.del('photos', id);
+    await Sync.tombstone('photos', id, { path: Sync.photoPath(p), orderId: p.orderId });
+  }
+
+  async function removeOrder(o) {
+    for (const p of await DB.byIndex('photos', 'orderId', o.id)) await removePhoto(p.id);
+    await DB.del('orders', o.id);
+    await Sync.tombstone('orders', o.id);
+    Sync.schedule();
   }
 
   async function genCode() {
     const d = new Date();
-    const prefix = `${(SETTINGS.codePrefix || 'AYU').toUpperCase()}-${String(d.getFullYear()).slice(2)}${String(d.getMonth() + 1).padStart(2, '0')}-`;
+    const prefix = `${(SETTINGS.codePrefix || 'AYU').toUpperCase()}-${String(d.getFullYear()).slice(2)}${String(d.getMonth() + 1).padStart(2, '0')}-${Sync.deviceCode()}`;
     let max = 0;
     (await getOrders()).forEach((o) => {
       if (o.code && o.code.startsWith(prefix)) max = Math.max(max, parseInt(o.code.slice(prefix.length), 10) || 0);
@@ -94,7 +127,7 @@
   async function addPhoto(orderId, kind, src, { raw = false } = {}) {
     const data = raw ? src : await UI.compressImage(src, 1280, 0.8);
     const thumb = raw ? src : await UI.compressImage(src, 360, 0.72);
-    const p = { id: uid(), orderId, kind, data, thumb, createdAt: Date.now() };
+    const p = { id: uid(), orderId, kind, data, thumb, createdAt: Date.now(), _dirty: true };
     await DB.put('photos', p);
     return p;
   }
@@ -176,7 +209,7 @@
     const recent = [...orders].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 5);
     const unpaid = active.filter((o) => payInfo(o).rest > 0).reduce((a, o) => a + payInfo(o).rest, 0);
     const daysSinceBackup = SETTINGS.lastBackup ? Math.floor((Date.now() - SETTINGS.lastBackup) / 86400000) : null;
-    const needBackup = orders.length > 0 && (daysSinceBackup === null || daysSinceBackup >= 7);
+    const needBackup = !Sync.signedIn() && orders.length > 0 && (daysSinceBackup === null || daysSinceBackup >= 7);
     const hour = new Date().getHours();
     const greet = hour < 11 ? 'Selamat pagi' : hour < 15 ? 'Selamat siang' : hour < 18 ? 'Selamat sore' : 'Selamat malam';
 
@@ -527,7 +560,7 @@
         case 'del-item': {
           const it = o.items.find((i) => i.id === itemId);
           if (!await confirmDialog(`Hapus barang "${it.name}" beserta fotonya?`, { danger: true, ok: 'Hapus' })) return;
-          for (const pid of it.photoIds || []) await DB.del('photos', pid);
+          for (const pid of it.photoIds || []) await removePhoto(pid);
           o.items = o.items.filter((i) => i.id !== itemId);
           await saveOrder(o, `Barang dihapus: ${it.name}`);
           toast('Barang dihapus');
@@ -559,7 +592,7 @@
             : `Kembalikan status ke "${STATUS[prev].label}"?`;
           if (!await confirmDialog(msg)) return;
           if (o.status === 'received' && o.handoverIn) {
-            for (const pid of [o.handoverIn.clientPhotoId, o.handoverIn.signatureId]) if (pid) await DB.del('photos', pid);
+            for (const pid of [o.handoverIn.clientPhotoId, o.handoverIn.signatureId]) if (pid) await removePhoto(pid);
             o.handoverIn = null;
             o.coverThumb = null;
           }
@@ -586,7 +619,7 @@
         case 'del-result': {
           const pid = el.dataset.pid;
           if (!await confirmDialog('Hapus foto hasil hias ini?', { danger: true, ok: 'Hapus' })) return;
-          await DB.del('photos', pid);
+          await removePhoto(pid);
           o.resultPhotoIds = (o.resultPhotoIds || []).filter((x) => x !== pid);
           await saveOrder(o, 'Foto hasil hias dihapus');
           reload('proof');
@@ -609,8 +642,7 @@
         case 'edit': go(`#/order/${o.id}/edit`); break;
         case 'delete': {
           if (!await confirmDialog(`Hapus permanen pesanan ${o.code} (${coupleName(o)}) beserta semua foto & buktinya?\nTindakan ini tidak bisa dibatalkan.`, { danger: true, ok: 'Hapus Permanen' })) return;
-          await DB.deleteByIndex('photos', 'orderId', o.id);
-          await DB.del('orders', o.id);
+          await removeOrder(o);
           toast('Pesanan dihapus');
           go('#/orders');
           break;
@@ -841,7 +873,7 @@
       title: isNew ? 'Tambah Barang Seserahan' : 'Ubah Barang',
       content, footer,
       onClose: async () => {
-        if (!saved) for (const pid of added) await DB.del('photos', pid);
+        if (!saved) for (const pid of added) await removePhoto(pid);
       },
     });
     const form = content;
@@ -880,7 +912,7 @@
       if (rm) {
         const pid = rm.dataset.rm;
         it.photoIds = it.photoIds.filter((x) => x !== pid);
-        if (added.includes(pid)) { await DB.del('photos', pid); added.splice(added.indexOf(pid), 1); } else removed.push(pid);
+        if (added.includes(pid)) { await removePhoto(pid); added.splice(added.indexOf(pid), 1); } else removed.push(pid);
         drawPhotos();
         return;
       }
@@ -914,7 +946,7 @@
         valuable: f.valuable.checked,
         notes: f.notes.value.trim(),
       });
-      for (const pid of removed) await DB.del('photos', pid);
+      for (const pid of removed) await removePhoto(pid);
       o.items = o.items || [];
       if (isNew) o.items.push(it); else o.items[o.items.findIndex((x) => x.id === it.id)] = it;
       await saveOrder(o, `${isNew ? 'Barang ditambahkan' : 'Barang diubah'}: ${it.name} ×${it.qty}`);
@@ -1344,9 +1376,13 @@
         <button class="btn primary" type="submit">Simpan Pengaturan</button>
       </form>
 
+      ${syncCard()}
+
       <section class="card">
         <div class="card-head"><h2>💾 Backup & Pemulihan Data</h2></div>
-        <p class="muted">Semua data & foto tersimpan <b>hanya di perangkat ini</b>. Lakukan backup rutin dan simpan file-nya di Google Drive / laptop / flashdisk. File backup juga bisa dipakai untuk memindahkan data ke HP lain.</p>
+        <p class="muted">${Sync.signedIn()
+    ? 'Data tersinkron ke database bersama Supabase. Backup tetap disarankan sebagai cadangan tambahan.'
+    : 'Semua data & foto tersimpan <b>hanya di perangkat ini</b>. Lakukan backup rutin dan simpan file-nya di Google Drive / laptop / flashdisk. File backup juga bisa dipakai untuk memindahkan data ke HP lain.'}</p>
         <p class="small">Backup terakhir: <b>${SETTINGS.lastBackup ? esc(fmt.datetime(SETTINGS.lastBackup)) : 'belum pernah'}</b> · ${orders.length} pesanan</p>
         <div class="btn-row">
           <button class="btn primary" data-act="backup">⬇️ Backup Semua Data</button>
@@ -1374,7 +1410,7 @@
         <div class="card-head"><h2>Zona Bahaya</h2></div>
         <button class="btn danger" data-act="wipe">🗑 Hapus Semua Data</button>
       </section>
-      <p class="muted center small">Ayu Seserahan v1.0 · bekerja 100% offline</p>`;
+      <p class="muted center small">Ayu Seserahan v1.1 · offline-first${Sync.signedIn() ? ' · sinkron Supabase' : ''}</p>`;
 
     $('#biz-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -1384,8 +1420,8 @@
       if (!patch.bizName) patch.bizName = DEFAULT_SETTINGS.bizName;
       if (!patch.codePrefix) patch.codePrefix = 'AYU';
       patch.codePrefix = patch.codePrefix.replace(/[^\w]/g, '').toUpperCase();
-      await saveSettings(patch);
-      toast('Pengaturan tersimpan', 'success');
+      await saveSettings(patch, { shared: true });
+      toast(Sync.signedIn() ? 'Pengaturan tersimpan & akan dibagikan ke semua perangkat' : 'Pengaturan tersimpan', 'success');
     });
 
     view.onclick = async (e) => {
@@ -1394,19 +1430,110 @@
       else if (act === 'restore') doRestore();
       else if (act === 'csv') doCSV();
       else if (act === 'install') doInstall();
+      else if (act === 'sync-login') doSyncLogin();
+      else if (act === 'sync-now') { Sync.sync(); toast('Menyinkronkan…'); }
+      else if (act === 'sync-logout') {
+        if (!await confirmDialog('Logout dari database bersama? Data di HP ini tetap ada, tetapi tidak akan tersinkron sampai login lagi.')) return;
+        await Sync.signOut();
+        render();
+      } else if (act === 'sync-disconnect') {
+        if (!await confirmDialog('Putuskan koneksi Supabase dari HP ini? Data di HP & di server tidak dihapus.')) return;
+        await Sync.disconnect();
+        render();
+      } else if (act === 'sync-device') {
+        const v = ($('#device-code').value || '').replace(/[^\w]/g, '').toUpperCase().slice(0, 3);
+        await Sync.setDeviceCode(v);
+        $('#device-code').value = v;
+        toast(v ? `Kode perangkat: ${v} (contoh kode: ${SETTINGS.codePrefix}-2612-${v}001)` : 'Kode perangkat dihapus', 'success');
+      }
       else if (act === 'persist') {
         const ok = await navigator.storage.persist();
         toast(ok ? 'Penyimpanan permanen aktif' : 'Browser menolak — pasang aplikasi ke layar utama lalu coba lagi', ok ? 'success' : 'error');
         render();
       } else if (act === 'wipe') {
-        if (!await confirmDialog('Hapus SEMUA pesanan, foto, dan bukti serah terima dari perangkat ini?\nPastikan sudah backup!', { danger: true, ok: 'Ya, hapus semua' })) return;
+        if (!await confirmDialog(Sync.signedIn()
+          ? 'Hapus semua data dari HP ini saja? Data di database bersama (Supabase) TIDAK ikut terhapus.'
+          : 'Hapus SEMUA pesanan, foto, dan bukti serah terima dari perangkat ini?\nPastikan sudah backup!', { danger: true, ok: 'Ya, hapus' })) return;
         if (!await confirmDialog('Yakin? Tindakan ini tidak bisa dibatalkan.', { danger: true, ok: 'Hapus Permanen' })) return;
         await DB.clear('orders');
         await DB.clear('photos');
-        toast('Semua data dihapus');
+        await DB.clear('tombstones');
+        if (Sync.configured()) await Sync.resetCursor();
+        toast(Sync.signedIn() ? 'Data di HP ini dihapus. Data di server tetap ada & akan diunduh lagi saat sinkron.' : 'Semua data dihapus');
         go('#/');
       }
     };
+  }
+
+  function syncCard() {
+    const st = Sync.state;
+    if (!Sync.signedIn()) {
+      return `
+      <section class="card sync-card">
+        <div class="card-head"><h2>☁️ Database Bersama (Supabase)</h2>${Sync.configured() ? '<span class="badge st-draft">Perlu login</span>' : ''}</div>
+        <p class="muted">Hubungkan ke Supabase agar <b>semua HP staf memakai data yang sama</b>. Aplikasi tetap bisa dipakai offline. Perubahan dikirim otomatis saat ada internet.</p>
+        <form id="sync-form" class="form" autocomplete="on" onsubmit="return false">
+          <label>Project URL<input name="url" type="url" inputmode="url" placeholder="https://xxxx.supabase.co" value="${esc(Sync.url())}" autocomplete="off"></label>
+          <label>Anon / publishable key<input name="key" placeholder="eyJhbGciOi… atau sb_publishable_…" autocomplete="off"></label>
+          <div class="grid2">
+            <label>Email staf<input name="email" type="email" autocomplete="username" value="${esc(Sync.email())}"></label>
+            <label>Password<input name="password" type="password" autocomplete="current-password"></label>
+          </div>
+          <button type="button" class="btn primary" data-act="sync-login">🔐 Hubungkan & Login</button>
+          ${Sync.configured() ? '<button type="button" class="btn ghost sm" data-act="sync-disconnect">Putuskan koneksi Supabase</button>' : ''}
+        </form>
+        <p class="muted small">Belum punya? Ikuti panduan di file <b>SUPABASE.md</b> pada repo aplikasi (± 10 menit, gratis).</p>
+      </section>`;
+    }
+    const statusText = {
+      ok: '✔ Tersinkron', syncing: '⟳ Menyinkronkan…', error: '⚠ Gagal', offline: '● Offline — menunggu internet', idle: 'Siap', auth: 'Perlu login',
+    }[st.status] || st.status;
+    return `
+      <section class="card sync-card">
+        <div class="card-head"><h2>☁️ Database Bersama (Supabase)</h2><span class="badge ${st.status === 'ok' ? 'st-done' : st.status === 'error' ? 'st-draft' : 'st-received'}">${esc(statusText)}</span></div>
+        <div class="info-grid">
+          <div><span>Login sebagai</span><b>${esc(Sync.email())}</b></div>
+          <div><span>Sinkron terakhir</span><b>${st.lastSync ? esc(fmt.datetime(st.lastSync)) : '-'}</b></div>
+          <div><span>Menunggu dikirim</span><b>${st.pending} perubahan</b></div>
+          <div><span>Server</span><b class="small">${esc(Sync.url().replace(/^https:\/\//, ''))}</b></div>
+        </div>
+        ${st.message ? `<div class="banner warn" style="margin-top:10px"><span>${esc(st.message)}</span></div>` : ''}
+        <div class="btn-row">
+          <button class="btn primary" data-act="sync-now">⟳ Sinkronkan Sekarang</button>
+          <button class="btn ghost" data-act="sync-logout">Logout</button>
+        </div>
+        <div class="grid2" style="margin-top:12px">
+          <label>Kode perangkat (opsional, 1–3 huruf)<input id="device-code" maxlength="3" value="${esc(Sync.deviceCode())}" placeholder="mis. A"></label>
+          <div style="display:flex;align-items:flex-end"><button class="btn ghost" data-act="sync-device">Simpan kode</button></div>
+        </div>
+        <p class="muted small">Beri tiap HP kode berbeda (A, B, C…) agar nomor pesanan yang dibuat saat offline di HP berbeda tidak sama.</p>
+      </section>`;
+  }
+
+  async function doSyncLogin() {
+    const f = $('#sync-form').elements;
+    const url = f.url.value.trim();
+    const key = f.key.value.trim();
+    const email = f.email.value.trim();
+    const password = f.password.value;
+    if (!url || !key || !email || !password) { toast('Lengkapi Project URL, key, email, dan password', 'error'); return; }
+    const btn = $('[data-act="sync-login"]');
+    btn.disabled = true;
+    btn.textContent = 'Menghubungkan…';
+    try {
+      await Sync.signIn(url, key, email, password);
+      const local = await getOrders();
+      if (local.length && await confirmDialog(`Login berhasil ✔\n\nAda ${local.length} pesanan di HP ini. Kirim ke database bersama supaya bisa dilihat staf lain?`, { ok: 'Ya, kirim', cancel: 'Tidak' })) {
+        await Sync.markAllDirty();
+      }
+      toast('Terhubung ke database bersama', 'success');
+      await Sync.sync();
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
+      btn.textContent = '🔐 Hubungkan & Login';
+    }
   }
 
   async function doBackup() {
@@ -1445,11 +1572,15 @@
     try {
       toast('Memulihkan data…');
       if (replace) { await DB.clear('orders'); await DB.clear('photos'); }
+      // Data hasil pemulihan ditandai agar dikirim ke database bersama.
+      data.orders.forEach((o) => { o._dirty = true; });
+      (data.photos || []).forEach((p) => { p._dirty = true; });
       await DB.putMany('orders', data.orders);
       if (data.photos?.length) {
         for (let i = 0; i < data.photos.length; i += 50) await DB.putMany('photos', data.photos.slice(i, i + 50));
       }
       if (data.settings && replace) await saveSettings({ ...data.settings, key: 'main' });
+      Sync.schedule(500);
       toast('Data berhasil dipulihkan', 'success');
       go('#/');
     } catch (err) {
@@ -1490,9 +1621,30 @@
    * ======================================================= */
   function updateNet() {
     const el = $('#net-status');
-    el.textContent = navigator.onLine ? '● Online' : '● Offline';
-    el.className = `net-chip ${navigator.onLine ? 'on' : 'off'}`;
-    el.title = navigator.onLine ? 'Terhubung internet' : 'Mode offline — semua data tetap tersimpan di perangkat';
+    const st = Sync.state;
+    const online = navigator.onLine;
+    let text = online ? '● Online' : '● Offline';
+    let cls = online ? 'on' : 'off';
+    let title = online ? 'Terhubung internet' : 'Mode offline — semua data tetap tersimpan di perangkat';
+    if (Sync.configured()) {
+      const pend = st.pending ? ` · ${st.pending}` : '';
+      if (st.status === 'auth') { text = '⚠ Login ulang'; cls = 'err'; title = 'Login ke database bersama di Pengaturan'; }
+      else if (!online || st.status === 'offline') { text = `● Offline${pend}`; cls = 'off'; title = `${st.pending} perubahan akan dikirim saat online`; }
+      else if (st.status === 'syncing') { text = '⟳ Sinkron…'; cls = 'on'; title = 'Menyinkronkan data'; }
+      else if (st.status === 'error') { text = `⚠ Gagal sinkron${pend}`; cls = 'err'; title = st.message; }
+      else { text = st.pending ? `☁ ${st.pending} antre` : '☁ Tersinkron'; cls = 'on'; title = st.lastSync ? `Sinkron terakhir ${fmt.datetime(st.lastSync)}` : 'Database bersama'; }
+    }
+    el.textContent = text;
+    el.className = `net-chip ${cls}`;
+    el.title = title;
+  }
+
+  function onRemoteChange() {
+    // Tampilkan data terbaru tanpa mengganggu form / modal yang sedang diisi.
+    const path = location.hash.replace(/^#/, '').split('?')[0];
+    const editing = /\/new$|\/edit$/.test(path) || $('#modal-root').children.length > 0;
+    if (!editing) render();
+    toast('Data diperbarui dari perangkat lain');
   }
 
   async function init() {
@@ -1501,13 +1653,25 @@
     window.addEventListener('offline', updateNet);
     window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; if (/^#\/?(settings)?$/.test(location.hash || '#/')) render(); });
     window.addEventListener('hashchange', () => { view.onclick = null; render(); window.scrollTo(0, 0); });
+    $('#net-status').addEventListener('click', () => go('#/settings'));
     try {
       await loadSettings();
+      await Sync.load();
     } catch (err) {
       view.innerHTML = `<div class="empty"><div class="empty-ico">⚠️</div><p>Penyimpanan perangkat tidak dapat dibuka. Pastikan browser tidak dalam mode penyamaran (incognito).</p><p class="muted">${esc(err.message)}</p></div>`;
       return;
     }
+    Sync.hooks.onRemoteChange = onRemoteChange;
+    Sync.onChange(() => {
+      updateNet();
+      if (location.hash.startsWith('#/settings') && Sync.signedIn() && !$('#modal-root').children.length && !document.activeElement?.closest?.('form')) {
+        const card = $('.sync-card');
+        if (card) card.outerHTML = syncCard();
+      }
+    });
+    updateNet();
     render();
+    Sync.start();
     if (navigator.storage?.persist) navigator.storage.persisted().then((p) => { if (!p) navigator.storage.persist(); });
     if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       navigator.serviceWorker.register('sw.js').catch((err) => console.warn('SW gagal:', err));

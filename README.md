@@ -28,6 +28,12 @@ Aplikasi ini **berjalan offline**: semua data dan foto tersimpan di perangkat (H
 - **Backup & pulihkan** (file `.json`, termasuk semua foto) dan **ekspor Excel (CSV)**.
 - **Pengaturan:** profil usaha, daftar petugas, awalan kode pesanan, dan ketentuan di tanda terima.
 
+## Database bersama (Supabase) — opsional
+
+Supaya beberapa HP staf memakai data yang sama, hubungkan aplikasi ke Supabase (gratis).
+Aplikasi tetap offline-first: data disimpan dulu di HP, lalu disinkronkan otomatis saat ada internet.
+Panduan lengkap ada di **[SUPABASE.md](SUPABASE.md)**.
+
 ## Cara menjalankan
 
 Aplikasi ini terdiri dari file statis biasa (HTML/CSS/JS) tanpa proses build dan tanpa library dari internet.
@@ -51,6 +57,8 @@ index.html            halaman utama
 css/style.css         tampilan + tata letak cetak
 js/db.js              penyimpanan lokal (IndexedDB)
 js/ui.js              modal, kamera, tanda tangan, kompres foto
+js/sync.js            sinkronisasi ke Supabase (offline-first)
+supabase/setup.sql    skrip pembuatan tabel & keamanan di Supabase
 js/app.js             logika aplikasi & semua halaman
 sw.js                 service worker (mode offline)
 manifest.webmanifest  data untuk instalasi PWA

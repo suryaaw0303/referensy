@@ -2,7 +2,7 @@
 const DB = (() => {
   'use strict';
   const NAME = 'ayu-seserahan';
-  const VERSION = 1;
+  const VERSION = 2;
   let dbPromise = null;
 
   function open() {
@@ -21,8 +21,17 @@ const DB = (() => {
           if (!db.objectStoreNames.contains('settings')) {
             db.createObjectStore('settings', { keyPath: 'key' });
           }
+          // v2: catatan penghapusan yang belum dikirim ke server (sinkronisasi)
+          if (!db.objectStoreNames.contains('tombstones')) {
+            db.createObjectStore('tombstones', { keyPath: 'key' });
+          }
         };
-        req.onsuccess = () => resolve(req.result);
+        req.onsuccess = () => {
+          const db = req.result;
+          // Jika versi baru aplikasi dibuka di tab lain, tutup koneksi lama agar upgrade tidak terhambat.
+          db.onversionchange = () => { db.close(); location.reload(); };
+          resolve(db);
+        };
         req.onerror = () => reject(req.error);
       });
     }

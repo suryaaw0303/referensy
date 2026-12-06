@@ -69,6 +69,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .net-chip { font-size: 12px; padding: 4px 10px; border-radius: 99px; white-space: nowrap; }
 .net-chip.on { background: var(--ok-l); color: var(--ok); }
 .net-chip.off { background: var(--gold-l); color: var(--warn); }
+.net-chip.err { background: var(--danger-l); color: var(--danger); }
+.net-chip { cursor: pointer; }
 
 .container { max-width: 960px; margin: 0 auto; padding: 16px; outline: none; }
 
